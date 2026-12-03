@@ -1,7 +1,7 @@
 #!/bin/sh
 # Cut a release: tag the version in Cargo.toml, push, wait for CI to build
 # and publish, then sync the Homebrew formula to the shared tap.
-set -eu
+set -euo pipefail
 
 version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
 tag="v$version"
