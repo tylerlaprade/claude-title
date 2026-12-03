@@ -13,7 +13,7 @@ jobs:
           - ubuntu-latest
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       # ShellCheck runs on Linux only: the macOS runners do not have it.
       - if: runner.os == 'Linux'
         name: Install current ShellCheck
