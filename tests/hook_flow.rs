@@ -649,6 +649,60 @@ fn a_daemon_steps_aside_when_the_binary_is_replaced() {
     drop(claude);
 }
 
+#[test]
+fn the_title_daemon_never_holds_the_session_folder() {
+    let folder = tempfile::tempdir().unwrap();
+    let pty = Pty::open();
+    let claude = sleeper();
+    let mut hook = Command::new(env!("CARGO_BIN_EXE_claude-title"))
+        .arg("hook")
+        .current_dir(folder.path())
+        .env_remove("TERM_PROGRAM")
+        .env("CLAUDE_CODE_ENTRYPOINT", "cli")
+        .env("CLAUDE_TITLE_TASKS_ROOT", "/var/empty")
+        .env("CLAUDE_TITLE_TTY", &pty.slave_path)
+        .env("CLAUDE_TITLE_PID", claude.0.id().to_string())
+        .env("CLAUDE_PROJECT_DIR", "")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    hook.stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"hook_event_name":"SessionStart","cwd":"/tmp/held-folder"}"#)
+        .unwrap();
+    assert!(hook.wait().unwrap().success());
+
+    let paths = state::paths_for_tty(&pty.slave_path).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && !daemon_holds_lock(&paths.lock) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let holders = Command::new("lsof")
+        .arg("-t")
+        .arg(&paths.lock)
+        .output()
+        .unwrap();
+    let daemon = String::from_utf8_lossy(&holders.stdout)
+        .lines()
+        .next()
+        .expect("a title daemon holds the lock")
+        .to_string();
+    let cwd = Command::new("lsof")
+        .args(["-a", "-p", &daemon, "-d", "cwd", "-Fn"])
+        .output()
+        .unwrap();
+    let cwd = String::from_utf8_lossy(&cwd.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix('n').map(str::to_string));
+    assert_eq!(cwd.as_deref(), Some("/"));
+
+    drop(claude);
+    wait_for_daemon_exit(&pty.slave_path);
+}
+
 fn sleeper() -> ChildGuard {
     ChildGuard(
         Command::new("sleep")

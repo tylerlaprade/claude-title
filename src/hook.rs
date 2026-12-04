@@ -459,6 +459,9 @@ fn spawn_daemon(tty: &Path, state: &Path, lock: &Path, pid: u32) -> Result<()> {
         .arg(lock)
         .arg("--pid")
         .arg(pid.to_string())
+        // A daemon that kept the session's folder as its working directory
+        // would count as someone still working there after Claude exits.
+        .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log));
