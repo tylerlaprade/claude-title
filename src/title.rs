@@ -78,7 +78,7 @@ impl TerminalTitle {
             Self::ThroughClaude(_) => false,
             #[cfg(target_os = "macos")]
             Self::Ghostty(_) => false,
-            Self::Rex(connection) => connection.claude_reports(),
+            Self::Rex(_) => true,
         }
     }
 

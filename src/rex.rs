@@ -2,9 +2,8 @@
 //! share the terminal's output stream. The title becomes the label of the Rex
 //! window, which Rex shows as its tab, while the session's terminal is the only
 //! block in that window. Rex marks a tab's status itself from the program
-//! status Claude Code reported in its terminal (OSC 7501). No control method
-//! sets that status, and nothing but Claude Code may write into the terminal
-//! it draws in, so a session that never reported keeps its status in the label.
+//! status Claude Code reported in its terminal (OSC 7501), so the label is the
+//! session's name alone.
 
 use crate::title::TerminalDetached;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -27,7 +26,6 @@ const PROTOCOL: &str = "rex.control.v1";
 const API_REVISION: u64 = 11;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(1);
 const LABEL_LIMIT: usize = 128;
-const CLAUDE_CODE: &str = "claude-code";
 
 #[derive(Debug)]
 struct Refusal {
@@ -252,7 +250,6 @@ pub(crate) struct Connection {
     original_path: PathBuf,
     renamed: Option<String>,
     reclaim: bool,
-    claude_reports: bool,
 }
 
 impl Connection {
@@ -291,11 +288,9 @@ impl Connection {
             original_path: original_path.to_owned(),
             renamed: None,
             reclaim: false,
-            claude_reports: false,
         };
         connection.locate(&mut events)?;
         connection.confirm_owner(&mut events)?;
-        connection.read_status(&mut events)?;
         connection.observe(events);
         Ok(connection)
     }
@@ -320,29 +315,6 @@ impl Connection {
             self.locate(&mut events)?;
             self.observe(events);
         }
-        Ok(())
-    }
-
-    pub(crate) fn claude_reports(&self) -> bool {
-        self.claude_reports
-    }
-
-    // Claude Code 2.1.328 reports its own state as claude-code when its
-    // terminal titles are on and Rex answered its one startup query within two
-    // seconds; a session that got no answer never reports.
-    fn reported_by_claude(&self, record: &Value) -> bool {
-        record["app"] == CLAUDE_CODE && record["owner"]["pid"] == self.owner
-    }
-
-    fn read_status(&mut self, events: &mut Vec<Value>) -> Result<()> {
-        let status = self.client.request(
-            "com.superlogical.terminal.program_status",
-            &json!({"session_id": self.session_id, "block_id": self.block_id, "args": {}}),
-            events,
-        )?;
-        self.claude_reports = status["records"]
-            .as_array()
-            .is_some_and(|records| records.iter().any(|record| self.reported_by_claude(record)));
         Ok(())
     }
 
@@ -497,7 +469,6 @@ impl Connection {
             match change["type"].as_str() {
                 Some("window_label_changed") => self.observe_label(&change["payload"]),
                 Some("session_view_changed") => self.observe_view(&change["payload"]),
-                Some("block_event") => self.observe_block(&change["payload"]),
                 // Every other change a title depends on also bumps the view,
                 // and Rex asks clients to skip the events they don't know.
                 _ => {}
@@ -535,15 +506,6 @@ impl Connection {
         }
     }
 
-    fn observe_block(&mut self, event: &Value) {
-        if event["block_id"] == self.block_id.as_str()
-            && event["name"] == "program_status_changed"
-            && self.reported_by_claude(&event["payload"]["record"])
-        {
-            self.claude_reports = true;
-        }
-    }
-
     fn observe_view(&mut self, change: &Value) {
         if self.unpaired_labels > 0 {
             self.unpaired_labels -= 1;
@@ -559,6 +521,8 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{State, StateKind};
+    use crate::title::{TerminalTitle, state_title};
     use std::os::unix::net::UnixListener;
     use std::process::Command;
     use std::sync::{Arc, Mutex, MutexGuard};
@@ -584,7 +548,6 @@ mod tests {
         views: usize,
         relabels: usize,
         child: u32,
-        claude_status_owner: Option<u32>,
         before_next_request: Vec<(&'static str, String)>,
     }
 
@@ -614,22 +577,6 @@ mod tests {
             });
             let socket = self.socket.as_mut().unwrap();
             socket.send(Message::text(message.to_string())).unwrap();
-        }
-
-        fn status_reported(&mut self, block: &str, app: &str, pid: u32) {
-            self.emit(&json!({
-                "type": "block_event",
-                "payload": {
-                    "block_id": block,
-                    "creator_name": "com.superlogical.terminal",
-                    "name": "program_status_changed",
-                    "payload": {
-                        "id": "",
-                        "record": {"state": "working", "app": app, "owner": {"pid": pid, "name": "claude"}},
-                        "reason": "report",
-                    },
-                },
-            }));
         }
 
         fn view_changed(&mut self) {
@@ -708,20 +655,6 @@ mod tests {
                 }
                 "session.view" => Ok(self.view()),
                 "com.superlogical.terminal.process" => Ok(json!({"child": {"pid": self.child}})),
-                "com.superlogical.terminal.program_status" => {
-                    let records: Vec<Value> = self
-                        .claude_status_owner
-                        .iter()
-                        .map(|pid| {
-                            json!({
-                                "state": "working",
-                                "app": CLAUDE_CODE,
-                                "owner": {"pid": pid, "name": "claude"},
-                            })
-                        })
-                        .collect();
-                    Ok(json!({"records": records}))
-                }
                 "session.set_window_label" => {
                     self.relabels += 1;
                     let label = payload["label"].as_str().unwrap_or_default().trim();
@@ -776,7 +709,6 @@ mod tests {
                 views: 0,
                 relabels: 0,
                 child,
-                claude_status_owner: None,
                 before_next_request: Vec::new(),
             }));
             let served = Arc::clone(&rex);
@@ -892,25 +824,39 @@ mod tests {
     }
 
     #[test]
-    fn a_session_is_known_to_report_from_its_record_or_its_next_report() {
+    fn a_rex_title_is_the_name_alone_in_every_state() {
         let fake = Fake::start();
-        fake.rex().claude_status_owner = Some(std::process::id());
-        assert!(fake.connect().unwrap().claude_reports());
-
-        let fake = Fake::start();
-        fake.rex().claude_status_owner = Some(std::process::id() + 1);
-        let mut connection = fake.connect().unwrap();
-        assert!(!connection.claude_reports());
-        fake.rex()
-            .status_reported(CLAUDE, "claude-title", std::process::id());
-        fake.rex()
-            .status_reported("block:other", CLAUDE_CODE, std::process::id());
-        connection.poll().unwrap();
-        assert!(!connection.claude_reports());
-        fake.rex()
-            .status_reported(CLAUDE, CLAUDE_CODE, std::process::id());
-        connection.poll().unwrap();
-        assert!(connection.claude_reports());
+        let connection = fake.connect().unwrap();
+        let title = TerminalTitle::Rex(Box::new(connection));
+        assert!(title.marks_status());
+        for kind in [
+            StateKind::Idle,
+            StateKind::Busy,
+            StateKind::Pending,
+            StateKind::Waiting,
+        ] {
+            let state = |custom_title: Option<&str>| State {
+                kind,
+                activity: kind,
+                epoch: 0,
+                claude_pid: 1,
+                project: "app".to_owned(),
+                custom_title: custom_title.map(str::to_owned),
+                title_scan: crate::session_title::SessionTitle::default(),
+                transcript_path: None,
+                transcript_offset: 0,
+                dialogs: Vec::new(),
+                resolved_dialog: false,
+                pending_session: String::new(),
+                pending_shells: Vec::new(),
+                pending_beyond_shells: false,
+            };
+            assert_eq!(
+                state_title(title.marks_status(), &state(Some("Fix")), None),
+                "Fix"
+            );
+            assert_eq!(state_title(title.marks_status(), &state(None), None), "app");
+        }
     }
 
     #[test]
