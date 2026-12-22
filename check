@@ -1,0 +1,40 @@
+#!/bin/bash
+# Usage: check [lint | test]
+# Checks formatting, lint and the tests, or only one half. The maintainer's Mac runs it before each push, and GitHub
+# runs it on Linux, where it lints the code only a Mac compiles too.
+set -uo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")" || exit
+export CI=true
+failed=0
+run() {
+  echo "--- $*"
+  "$@" || failed=1
+}
+read -ra clippy <<<"${CARGO_CLIPPY:-cargo clippy}"
+
+lint() {
+  run shellcheck check release.sh
+  run cargo fmt --check
+  run "${clippy[@]}" --all-targets -- -D warnings
+  if [[ $OSTYPE == linux* ]]; then
+    run "${clippy[@]}" --all-targets --target aarch64-apple-darwin -- -D warnings
+  fi
+}
+
+check_tests() {
+  run cargo test
+}
+
+case ${1:-} in
+  "")
+    lint
+    check_tests
+    ;;
+  lint) lint ;;
+  test) check_tests ;;
+  *)
+    echo "Usage: check [lint | test]" >&2
+    exit 2
+    ;;
+esac
+exit "$failed"

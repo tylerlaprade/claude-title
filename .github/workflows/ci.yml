@@ -3,33 +3,51 @@ name: CI
 on:
   pull_request:
   push:
+  schedule:
+    - cron: '23 7 * * *'
+
+permissions:
+  contents: read
 
 jobs:
-  test:
-    strategy:
-      matrix:
-        os:
-          - macos-latest
-          - ubuntu-latest
-    runs-on: ${{ matrix.os }}
+  linux:
+    if: ${{ github.event_name != 'schedule' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      # ShellCheck runs on Linux only: the macOS runners do not have it.
-      - if: runner.os == 'Linux'
-        name: Install current ShellCheck
+      - name: Get the code
+        uses: actions/checkout@v7
+      - name: Get Rust for Linux and the Mac
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy,rustfmt
+          targets: aarch64-apple-darwin
+      - name: Get the current ShellCheck and the shared lint policy
         run: |
           /home/linuxbrew/.linuxbrew/bin/brew install shellcheck
           echo /home/linuxbrew/.linuxbrew/bin >>"$GITHUB_PATH"
-      - if: runner.os == 'Linux'
-        run: curl -fsSL -o "$HOME/.shellcheckrc" https://raw.githubusercontent.com/tylerlaprade/dotfiles/master/.shellcheckrc
-      - if: runner.os == 'Linux'
-        run: shellcheck release.sh
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy,rustfmt
-      - run: curl -fsSL -o "$HOME/.rustfmt.toml" https://raw.githubusercontent.com/tylerlaprade/dotfiles/master/.rustfmt.toml
-      - run: cargo fmt --check
-      - run: curl -fsSL -o "$RUNNER_TEMP/cargo-clippy.py" https://raw.githubusercontent.com/tylerlaprade/dotfiles/master/scripts/cargo-clippy.py
-      - run: python3 "$RUNNER_TEMP/cargo-clippy.py" clippy --all-targets -- -D warnings
-      - run: cargo test
-      - run: cargo build --release
+          curl -fsSL -o "$HOME/.shellcheckrc" https://raw.githubusercontent.com/tylerlaprade/dotfiles/master/.shellcheckrc
+          curl -fsSL -o "$HOME/.rustfmt.toml" https://raw.githubusercontent.com/tylerlaprade/dotfiles/master/.rustfmt.toml
+          curl -fsSL -o /tmp/cargo-clippy.py https://raw.githubusercontent.com/tylerlaprade/dotfiles/master/scripts/cargo-clippy.py
+          curl -fsSL -o /tmp/markdown-links.py https://raw.githubusercontent.com/tylerlaprade/dotfiles/master/scripts/markdown-links.py
+      - name: Check the links in the Markdown files
+        run: python3 /tmp/markdown-links.py
+      - name: Check formatting, lint for Linux and the Mac, and the tests
+        env:
+          CARGO_CLIPPY: python3 /tmp/cargo-clippy.py clippy
+        run: ./check
+
+  start-mac:
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start the Mac tests each day, and for a push made without the pre-push check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = schedule ] || jq -e 'any(.commits[]; .message | contains("Agent-Harness: ") | not)' "$GITHUB_EVENT_PATH"; then
+            gh workflow run mac.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
+          fi
