@@ -777,7 +777,7 @@ mod tests {
                 Ok(Message::Text(text)) => serde_json::from_str(&text).unwrap(),
                 Err(tungstenite::Error::Io(error)) if waiting(&error) => {
                     drop(rex);
-                    thread::yield_now();
+                    thread::sleep(Duration::from_millis(1));
                     continue;
                 }
                 Ok(_) | Err(_) => return,
