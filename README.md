@@ -72,8 +72,7 @@ need that permission.
 - After you approve something, the title stays on `Action required` until that
   tool finishes. Claude Code doesn't announce the approval itself.
 - A dev server or a `tail -f` left running in the background doesn't count as a
-  background task, so the tab still says `Ready`. On Linux, this needs `lsof`,
-  and it doesn't work if you've set `TMPDIR`.
+  background task, so the tab still says `Ready`.
 - Other commands that never exit, such as `docker compose up` or a file watcher,
   keep the tab on `Waiting`.
 

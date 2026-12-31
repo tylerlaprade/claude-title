@@ -32,6 +32,7 @@ struct PendingShell {
 struct ShellWatch {
     raw: Vec<u8>,
     shells: Vec<PendingShell>,
+    prober: probe::Prober,
     last_probe: Instant,
 }
 
@@ -185,6 +186,7 @@ fn run_loop(tty: &mut TerminalTitle, state_path: &Path, initial_pid: u32) -> Res
                                     misses: 0,
                                 })
                                 .collect(),
+                            prober: probe::Prober::default(),
                             last_probe: now,
                         });
                     }
@@ -198,7 +200,9 @@ fn run_loop(tty: &mut TerminalTitle, state_path: &Path, initial_pid: u32) -> Res
                         .iter()
                         .map(|shell| shell.task_id.clone())
                         .collect();
-                    let verdicts = probe::tasks(&current.value.pending_session, &task_ids);
+                    let verdicts = watch
+                        .prober
+                        .tasks(&current.value.pending_session, &task_ids);
                     let mut kept = Vec::new();
                     for (mut shell, verdict) in watch.shells.drain(..).zip(verdicts) {
                         match verdict {

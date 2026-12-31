@@ -37,11 +37,6 @@ Claude started something in the background that hasn't ended.
 [Some commands that never end](statuses.md#waiting) hold the title there until
 you stop them.
 
-claude-title uses `lsof` to recognize a dev server. macOS includes it. On
-Linux, install it if it's missing, or every background command will hold
-`Waiting`. The same happens if you've set `CLAUDE_CODE_TMPDIR`, or `TMPDIR` on
-Linux, because claude-title looks for Claude Code's temporary files in `/tmp`.
-
 ## The tab doesn't say Action required
 
 Claude Code reports a prompt only after you've typed nothing for about six

@@ -1,8 +1,15 @@
+use crate::process::{self, FileId};
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::Duration;
+
+const PATIENCE: Duration = Duration::from_secs(2);
 
 pub enum ShellProbe {
     /// Runs until killed — a listening socket, or nothing but shells and a
@@ -25,83 +32,216 @@ pub enum ShellProbe {
 // decide this one's verdict.
 #[must_use]
 pub fn tasks(session_id: &str, task_ids: &[String]) -> Vec<ShellProbe> {
-    tasks_under(&tasks_root(), session_id, task_ids)
+    Prober::default().tasks(session_id, task_ids)
 }
 
-// One call probes every shell of a probe cycle: the process table is read
-// once and all trees share one listening-socket query, so the cost per cycle
-// stays flat as pending shells accumulate.
-fn tasks_under(root: &Path, session_id: &str, task_ids: &[String]) -> Vec<ShellProbe> {
-    enum Partial {
-        Done(ShellProbe),
-        Tree(HashSet<u32>),
+type Answer = (Scanner, Vec<ShellProbe>);
+
+enum Scan {
+    Ready(Scanner),
+    Running(Receiver<Answer>),
+}
+
+pub struct Prober {
+    scan: Option<Scan>,
+    patience: Duration,
+}
+
+impl Default for Prober {
+    fn default() -> Self {
+        Self::new(Scanner::default(), PATIENCE)
     }
-    let mut table = None;
-    let partials: Vec<Partial> = task_ids
-        .iter()
-        .map(|task_id| {
-            if !path_safe(session_id) || !path_safe(task_id) {
-                return Partial::Done(ShellProbe::Unknown);
-            }
-            let outputs = task_outputs(root, session_id, task_id);
-            if outputs.is_empty() {
-                return Partial::Done(ShellProbe::Unknown);
-            }
-            let mut holders = HashSet::new();
-            let mut lsof_ran = false;
-            for output in &outputs {
-                if let Some(pids) = file_holders(output) {
-                    lsof_ran = true;
-                    holders.extend(pids);
+}
+
+impl Prober {
+    fn new(scanner: Scanner, patience: Duration) -> Self {
+        Self {
+            scan: Some(Scan::Ready(scanner)),
+            patience,
+        }
+    }
+
+    pub fn tasks(&mut self, session_id: &str, task_ids: &[String]) -> Vec<ShellProbe> {
+        self.tasks_within(tasks_root(), session_id, task_ids)
+    }
+
+    fn tasks_within(
+        &mut self,
+        root: PathBuf,
+        session_id: &str,
+        task_ids: &[String],
+    ) -> Vec<ShellProbe> {
+        let scanner = match self.scan.take() {
+            Some(Scan::Ready(scanner)) => scanner,
+            Some(Scan::Running(answer)) => match answer.try_recv() {
+                Ok((scanner, _)) => scanner,
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.scan = Some(Scan::Running(answer));
+                    return unknown(task_ids);
                 }
+                Err(mpsc::TryRecvError::Disconnected) => Scanner::default(),
+            },
+            None => Scanner::default(),
+        };
+        let answer = scanner.start(root, session_id.to_string(), task_ids.to_vec());
+        match answer.recv_timeout(self.patience) {
+            Ok((scanner, verdicts)) => {
+                self.scan = Some(Scan::Ready(scanner));
+                verdicts
             }
-            if !lsof_ran {
-                // A probe that could not run must not read as "task ended":
-                // Gone is the one verdict that releases the waiting title.
-                return Partial::Done(ShellProbe::Unknown);
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.scan = Some(Scan::Running(answer));
+                unknown(task_ids)
             }
-            if holders.is_empty() {
-                return Partial::Done(ShellProbe::Gone);
-            }
-            let mut tree = holders.clone();
-            let table = table.get_or_insert_with(ProcessTable::capture);
-            if let Ok(table) = table {
-                for pid in holders {
-                    table.descend(pid, &mut tree);
-                }
-            }
-            Partial::Tree(tree)
-        })
-        .collect();
-    let union = partials
-        .iter()
-        .filter_map(|partial| match partial {
-            Partial::Tree(tree) => Some(tree),
-            Partial::Done(_) => None,
-        })
-        .flatten()
-        .copied()
-        .collect();
-    let listeners = listening_pids(&union);
-    partials
-        .into_iter()
-        .map(|partial| match partial {
-            Partial::Done(verdict) => verdict,
-            Partial::Tree(tree) => {
-                let listens = tree.iter().any(|pid| listeners.contains(pid));
-                if listens
-                    || table
-                        .as_ref()
-                        .and_then(|table| table.as_ref().ok())
-                        .is_some_and(|table| table.bare_tail(&tree))
-                {
-                    ShellProbe::Endless
+            Err(mpsc::RecvTimeoutError::Disconnected) => unknown(task_ids),
+        }
+    }
+}
+
+fn unknown(task_ids: &[String]) -> Vec<ShellProbe> {
+    task_ids.iter().map(|_| ShellProbe::Unknown).collect()
+}
+
+type OpenFiles = Box<dyn FnMut(u32) -> io::Result<HashSet<FileId>> + Send>;
+
+struct Scanner {
+    open_files: OpenFiles,
+    examined: HashSet<u32>,
+    holders: HashMap<FileId, HashSet<u32>>,
+}
+
+impl Default for Scanner {
+    fn default() -> Self {
+        Self {
+            open_files: Box::new(process::open_files),
+            examined: HashSet::new(),
+            holders: HashMap::new(),
+        }
+    }
+}
+
+impl Scanner {
+    fn start(
+        mut self,
+        root: PathBuf,
+        session_id: String,
+        task_ids: Vec<String>,
+    ) -> Receiver<Answer> {
+        let (sender, answer) = mpsc::channel();
+        let _ = thread::Builder::new().spawn(move || {
+            let verdicts = self.tasks_under(&root, &session_id, &task_ids);
+            let _ = sender.send((self, verdicts));
+        });
+        answer
+    }
+
+    fn tasks_under(
+        &mut self,
+        root: &Path,
+        session_id: &str,
+        task_ids: &[String],
+    ) -> Vec<ShellProbe> {
+        let outputs: Vec<HashSet<FileId>> = task_ids
+            .iter()
+            .map(|task_id| {
+                if path_safe(session_id) && path_safe(task_id) {
+                    task_outputs(root, session_id, task_id)
+                        .iter()
+                        .filter_map(|output| FileId::of(output).ok())
+                        .collect()
                 } else {
-                    ShellProbe::Running
+                    HashSet::new()
                 }
+            })
+            .collect();
+        let every_process_answered = self.refresh_holders(&outputs);
+        outputs
+            .iter()
+            .map(|files| {
+                let holders = self.holders_of(files);
+                if !holders.is_empty() {
+                    verdict(&holders)
+                } else if files.is_empty() || !every_process_answered {
+                    ShellProbe::Unknown
+                } else {
+                    ShellProbe::Gone
+                }
+            })
+            .collect()
+    }
+
+    fn holders_of(&self, files: &HashSet<FileId>) -> HashSet<u32> {
+        files
+            .iter()
+            .filter_map(|file| self.holders.get(file))
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    fn refresh_holders(&mut self, outputs: &[HashSet<FileId>]) -> bool {
+        let wanted: HashSet<FileId> = outputs.iter().flatten().copied().collect();
+        if wanted.is_empty() {
+            return true;
+        }
+        let known: HashSet<u32> = self.holders.drain().flat_map(|(_, pids)| pids).collect();
+        let Ok(running) = process::inspectable_pids() else {
+            self.examined.clear();
+            return false;
+        };
+        let (settled, unsettled): (Vec<u32>, Vec<u32>) = running
+            .iter()
+            .partition(|pid| self.examined.contains(pid) && !known.contains(pid));
+        self.examined = running;
+        let mut every_process_answered = self.examine(&unsettled, &wanted);
+        if self.any_unheld(outputs) {
+            every_process_answered &= self.examine(&settled, &wanted);
+        }
+        while every_process_answered && self.any_unheld(outputs) {
+            let Ok(running) = process::inspectable_pids() else {
+                return false;
+            };
+            let newcomers: Vec<u32> = running.difference(&self.examined).copied().collect();
+            if newcomers.is_empty() {
+                break;
             }
-        })
-        .collect()
+            self.examined.extend(&newcomers);
+            every_process_answered &= self.examine(&newcomers, &wanted);
+        }
+        every_process_answered
+    }
+
+    fn any_unheld(&self, outputs: &[HashSet<FileId>]) -> bool {
+        outputs
+            .iter()
+            .any(|files| !files.is_empty() && self.holders_of(files).is_empty())
+    }
+
+    fn examine(&mut self, pids: &[u32], wanted: &HashSet<FileId>) -> bool {
+        let mut every_process_answered = true;
+        for pid in pids {
+            if let Ok(files) = (self.open_files)(*pid) {
+                for file in files.intersection(wanted) {
+                    self.holders.entry(*file).or_default().insert(*pid);
+                }
+            } else {
+                every_process_answered = false;
+                self.examined.remove(pid);
+            }
+        }
+        every_process_answered
+    }
+}
+
+fn verdict(holders: &HashSet<u32>) -> ShellProbe {
+    let tree = process::descendants(holders);
+    if process::tcp_listener(tree.as_ref().unwrap_or(holders))
+        || tree.is_ok_and(|tree| bare_tail(&tree))
+    {
+        ShellProbe::Endless
+    } else {
+        ShellProbe::Running
+    }
 }
 
 fn path_safe(value: &str) -> bool {
@@ -114,8 +254,22 @@ fn path_safe(value: &str) -> bool {
 fn tasks_root() -> PathBuf {
     match env::var_os("CLAUDE_TITLE_TASKS_ROOT") {
         Some(root) => PathBuf::from(root),
-        None => PathBuf::from("/tmp").join(format!("claude-{}", unsafe { libc::getuid() })),
+        None => claude_temporary_folder(cfg!(target_os = "macos"), |name| env::var_os(name))
+            .join(format!("claude-{}", unsafe { libc::getuid() })),
     }
+}
+
+fn claude_temporary_folder(macos: bool, variable: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    let names: &[&str] = if macos {
+        &["CLAUDE_CODE_TMPDIR"]
+    } else {
+        &["CLAUDE_CODE_TMPDIR", "TMPDIR", "TMP", "TEMP"]
+    };
+    names
+        .iter()
+        .filter_map(|name| variable(name))
+        .find(|folder| !folder.is_empty())
+        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
 }
 
 fn task_outputs(root: &Path, session_id: &str, task_id: &str) -> Vec<PathBuf> {
@@ -137,159 +291,36 @@ fn task_outputs(root: &Path, session_id: &str, task_id: &str) -> Vec<PathBuf> {
     outputs
 }
 
-fn file_holders(path: &Path) -> Option<Vec<u32>> {
-    let path = path.to_str()?;
-    let output = crate::subprocess::output(Command::new("lsof").args(["-t", "--", path])).ok()?;
-    if !output.status.success() && (output.status.code() != Some(1) || !output.stderr.is_empty()) {
-        return None;
-    }
-    Some(
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| line.trim().parse().ok())
-            .collect(),
-    )
-}
-
-struct ProcessTable {
-    parents: HashMap<u32, u32>,
-    children: HashMap<u32, Vec<u32>>,
-    programs: HashMap<u32, String>,
-}
-
-impl ProcessTable {
-    // `comm` is the executable, not the command line, so none of the quoting,
-    // escaping, or substring hazards that rule out command-text matching
-    // apply to it.
-    fn capture() -> anyhow::Result<Self> {
-        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-        let mut parents = HashMap::new();
-        let mut programs = HashMap::new();
-        let output =
-            crate::subprocess::output(Command::new("/bin/ps").args(["-axo", "pid=,ppid=,comm="]))?;
-        anyhow::ensure!(
-            output.status.success(),
-            "process snapshot failed: {}",
-            output.status
-        );
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            let mut parts = line.split_whitespace();
-            let pid = parts.next().and_then(|value| value.parse::<u32>().ok());
-            let ppid = parts.next().and_then(|value| value.parse::<u32>().ok());
-            let (Some(pid), Some(ppid)) = (pid, ppid) else {
-                continue;
-            };
-            children.entry(ppid).or_default().push(pid);
-            parents.insert(pid, ppid);
-            let comm = parts.collect::<Vec<_>>().join(" ");
-            let program = comm
-                .rsplit('/')
-                .next()
-                .unwrap_or(&comm)
-                .trim_start_matches('-')
-                .to_string();
-            programs.insert(pid, program);
-        }
-        Ok(Self {
-            parents,
-            children,
-            programs,
-        })
-    }
-
-    fn descend(&self, root: u32, into: &mut HashSet<u32>) {
-        let mut queue = vec![root];
-        while let Some(pid) = queue.pop() {
-            if let Some(direct) = self.children.get(&pid) {
-                for child in direct {
-                    if into.insert(*child) {
-                        queue.push(*child);
-                    }
-                }
-            }
+// A bare log tail never exits, so it must not hold the waiting title. But
+// `tail -f log | grep -m1 done` is awaited — the shell exits when grep
+// matches — so the tree must hold nothing beyond shells and tails.
+fn bare_tail(tree: &HashSet<u32>) -> bool {
+    let mut saw_tail = false;
+    for pid in tree {
+        match process::program(*pid).as_deref() {
+            Some("tail") => saw_tail = true,
+            Some("sh" | "bash" | "zsh" | "dash" | "fish" | "ksh") => {}
+            _ => return false,
         }
     }
-
-    // A bare log tail never exits, so it must not hold the waiting title. But
-    // `tail -f log | grep -m1 done` is awaited — the shell exits when grep
-    // matches — so the tree must hold nothing beyond shells and tails.
-    fn bare_tail(&self, tree: &HashSet<u32>) -> bool {
-        let mut saw_tail = false;
-        for pid in tree {
-            match self.programs.get(pid).map(String::as_str) {
-                Some("tail") => saw_tail = true,
-                Some("sh" | "bash" | "zsh" | "dash" | "fish" | "ksh") => {}
-                _ => return false,
-            }
-        }
-        saw_tail
-    }
-
-    fn ancestor(&self, mut pid: u32, wanted: impl Fn(u32) -> bool) -> anyhow::Result<Option<u32>> {
-        for _ in 0..=self.parents.len() {
-            if wanted(pid) {
-                return Ok(Some(pid));
-            }
-            if pid <= 1 {
-                return Ok(None);
-            }
-            pid = *self.parents.get(&pid).ok_or_else(|| {
-                anyhow::anyhow!("session process disappeared during terminal lookup")
-            })?;
-        }
-        anyhow::bail!("process ancestry contains a cycle");
-    }
+    saw_tail
 }
 
 pub(crate) fn terminal_ancestor(pid: u32, terminal: &str) -> anyhow::Result<Option<u32>> {
-    let table = ProcessTable::capture()?;
-    table.ancestor(pid, |candidate| {
-        table
-            .programs
-            .get(&candidate)
-            .is_some_and(|program| program == terminal)
+    process::ancestor(pid, |candidate| {
+        process::program(candidate).is_some_and(|program| program == terminal)
     })
 }
 
 pub(crate) fn descends_from(pid: u32, ancestor: u32) -> anyhow::Result<bool> {
-    let table = ProcessTable::capture()?;
-    Ok(table
-        .ancestor(pid, |candidate| candidate == ancestor)?
-        .is_some())
-}
-
-fn listening_pids(pids: &HashSet<u32>) -> HashSet<u32> {
-    if pids.is_empty() {
-        return HashSet::new();
-    }
-    let list = pids
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    let output = crate::subprocess::output(Command::new("lsof").args([
-        "-t",
-        "-a",
-        "-nP",
-        "-iTCP",
-        "-sTCP:LISTEN",
-        "-p",
-        &list,
-    ]));
-    let Ok(output) = output else {
-        return HashSet::new();
-    };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| line.trim().parse().ok())
-        .collect()
+    Ok(process::ancestor(pid, |candidate| candidate == ancestor)?.is_some())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs::File;
-    use std::process::{Child, Stdio};
+    use std::process::{Child, Command, Stdio};
 
     struct ChildGuard(Child);
 
@@ -301,9 +332,30 @@ mod tests {
     }
 
     fn probe_one(root: &Path, session_id: &str, task_id: &str) -> ShellProbe {
-        tasks_under(root, session_id, &[task_id.to_string()])
+        probe_again(&mut Scanner::default(), root, session_id, task_id)
+    }
+
+    fn probe_again(
+        scanner: &mut Scanner,
+        root: &Path,
+        session_id: &str,
+        task_id: &str,
+    ) -> ShellProbe {
+        scanner
+            .tasks_under(root, session_id, &[task_id.to_string()])
             .pop()
             .unwrap()
+    }
+
+    fn becomes(expected: &ShellProbe, mut probe: impl FnMut() -> ShellProbe) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::mem::discriminant(&probe()) != std::mem::discriminant(expected) {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        true
     }
 
     fn plant(root: &Path, task_id: &str) -> PathBuf {
@@ -340,10 +392,11 @@ mod tests {
     fn unheld_output_file_is_gone() {
         let root = tempfile::tempdir().unwrap();
         plant(root.path(), "finished1");
-        assert!(matches!(
-            probe_one(root.path(), "session", "finished1"),
-            ShellProbe::Gone
-        ));
+        assert!(becomes(&ShellProbe::Gone, || probe_one(
+            root.path(),
+            "session",
+            "finished1"
+        )));
     }
 
     #[test]
@@ -362,9 +415,11 @@ mod tests {
                 .spawn()
                 .unwrap(),
         );
-        let probed = probe_one(root.path(), "session", "shared1");
+        let gone = becomes(&ShellProbe::Gone, || {
+            probe_one(root.path(), "session", "shared1")
+        });
         drop(holder);
-        assert!(matches!(probed, ShellProbe::Gone));
+        assert!(gone);
     }
 
     #[test]
@@ -403,10 +458,11 @@ mod tests {
                 .spawn()
                 .unwrap(),
         );
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let probed = probe_one(root.path(), "session", "tailwait1");
+        let awaited = becomes(&ShellProbe::Running, || {
+            probe_one(root.path(), "session", "tailwait1")
+        });
         drop(holder);
-        assert!(matches!(probed, ShellProbe::Running));
+        assert!(awaited);
     }
 
     #[test]
@@ -428,14 +484,11 @@ mod tests {
                 .spawn()
                 .unwrap(),
         );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut verdict = probe_one(root.path(), "session", "nested1");
-        while !matches!(verdict, ShellProbe::Endless) && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            verdict = probe_one(root.path(), "session", "nested1");
-        }
+        let endless = becomes(&ShellProbe::Endless, || {
+            probe_one(root.path(), "session", "nested1")
+        });
         drop(holder);
-        assert!(matches!(verdict, ShellProbe::Endless));
+        assert!(endless);
     }
 
     #[test]
@@ -454,5 +507,192 @@ mod tests {
         let probed = probe_one(root.path(), "session", "busy1");
         drop(holder);
         assert!(matches!(probed, ShellProbe::Running));
+    }
+
+    fn hold(path: &Path) -> ChildGuard {
+        ChildGuard(
+            Command::new("sleep")
+                .arg("30")
+                .stdin(Stdio::null())
+                .stdout(File::options().append(true).open(path).unwrap())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_task_that_ends_is_gone() {
+        let root = tempfile::tempdir().unwrap();
+        let holder = hold(&plant(root.path(), "ends1"));
+        let mut scanner = Scanner::default();
+        let before = probe_again(&mut scanner, root.path(), "session", "ends1");
+        drop(holder);
+        assert!(matches!(before, ShellProbe::Running));
+        assert!(becomes(&ShellProbe::Gone, || probe_again(
+            &mut scanner,
+            root.path(),
+            "session",
+            "ends1"
+        )));
+    }
+
+    #[test]
+    fn a_task_that_hands_its_file_to_a_child_keeps_running() {
+        let root = tempfile::tempdir().unwrap();
+        let path = plant(root.path(), "handed1");
+        let mut parent = ChildGuard(
+            Command::new("sh")
+                .args(["-c", "read -r line; sleep 30 & echo $!"])
+                .stdin(Stdio::piped())
+                .stdout(File::create(&path).unwrap())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let mut scanner = Scanner::default();
+        let before = probe_again(&mut scanner, root.path(), "session", "handed1");
+        drop(parent.0.stdin.take());
+        parent.0.wait().unwrap();
+        let after = probe_again(&mut scanner, root.path(), "session", "handed1");
+        let child: i32 = fs::read_to_string(&path).unwrap().trim().parse().unwrap();
+        unsafe { libc::kill(child, libc::SIGKILL) };
+        assert!(matches!(before, ShellProbe::Running));
+        assert!(matches!(after, ShellProbe::Running));
+        assert!(becomes(&ShellProbe::Gone, || probe_again(
+            &mut scanner,
+            root.path(),
+            "session",
+            "handed1"
+        )));
+    }
+
+    #[test]
+    fn a_task_that_hands_its_file_over_during_the_probe_keeps_running() {
+        let root = tempfile::tempdir().unwrap();
+        let path = plant(root.path(), "midprobe1");
+        let first = hold(&path);
+        let first_pid = first.0.id();
+        let mut handing_over = Some(first);
+        let heir = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let handed_to = heir.clone();
+        let mut scanner = Scanner {
+            open_files: Box::new(move |pid| {
+                if pid == first_pid && handing_over.is_some() {
+                    *handed_to.lock().unwrap() = Some(hold(&path));
+                    drop(handing_over.take());
+                }
+                process::open_files(pid)
+            }),
+            ..Scanner::default()
+        };
+        let probed = probe_again(&mut scanner, root.path(), "session", "midprobe1");
+        assert!(heir.lock().unwrap().take().is_some());
+        assert!(matches!(probed, ShellProbe::Running));
+    }
+
+    #[test]
+    fn a_reused_pid_does_not_keep_a_finished_task_running() {
+        let root = tempfile::tempdir().unwrap();
+        let file = FileId::of(&plant(root.path(), "reused1")).unwrap();
+        let stranger = hold(&plant(root.path(), "stranger1"));
+        let pid = stranger.0.id();
+        let mut scanner = Scanner::default();
+        scanner.examined.insert(pid);
+        scanner.holders.insert(file, HashSet::from([pid]));
+        let gone = becomes(&ShellProbe::Gone, || {
+            probe_again(&mut scanner, root.path(), "session", "reused1")
+        });
+        drop(stranger);
+        assert!(gone);
+    }
+
+    #[test]
+    fn a_probe_that_fails_is_unknown_until_it_works_again() {
+        let root = tempfile::tempdir().unwrap();
+        let holder = hold(&plant(root.path(), "failing1"));
+        let mut scanner = Scanner::default();
+        let before = probe_again(&mut scanner, root.path(), "session", "failing1");
+        scanner.open_files = Box::new(|_| Err(io::Error::other("the kernel did not answer")));
+        let failed = probe_again(&mut scanner, root.path(), "session", "failing1");
+        scanner.open_files = Box::new(process::open_files);
+        let recovered = probe_again(&mut scanner, root.path(), "session", "failing1");
+        drop(holder);
+        assert!(matches!(before, ShellProbe::Running));
+        assert!(matches!(failed, ShellProbe::Unknown));
+        assert!(matches!(recovered, ShellProbe::Running));
+    }
+
+    #[test]
+    fn a_probe_that_hangs_is_unknown_until_it_answers() {
+        let root = tempfile::tempdir().unwrap();
+        plant(root.path(), "hanging1");
+        let (release, held) = mpsc::channel::<()>();
+        let scanner = Scanner {
+            open_files: Box::new(move |pid| {
+                let _ = held.recv();
+                process::open_files(pid)
+            }),
+            ..Scanner::default()
+        };
+        let mut prober = Prober::new(scanner, Duration::from_millis(50));
+        let mut probe = || {
+            prober
+                .tasks_within(
+                    root.path().to_path_buf(),
+                    "session",
+                    &["hanging1".to_string()],
+                )
+                .pop()
+                .unwrap()
+        };
+        assert!(matches!(probe(), ShellProbe::Unknown));
+        assert!(matches!(probe(), ShellProbe::Unknown));
+        drop(release);
+        assert!(becomes(&ShellProbe::Gone, probe));
+    }
+
+    #[test]
+    fn a_running_task_does_not_reexamine_settled_processes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = plant(root.path(), "steady1");
+        let first = hold(&path);
+        let mut scanner = Scanner::default();
+        let before = probe_again(&mut scanner, root.path(), "session", "steady1");
+        scanner.open_files = Box::new(|pid| {
+            assert_ne!(
+                pid,
+                std::process::id(),
+                "a settled process was examined again"
+            );
+            process::open_files(pid)
+        });
+        let second = hold(&path);
+        let joined = probe_again(&mut scanner, root.path(), "session", "steady1");
+        let holders = scanner.holders_of(&HashSet::from([FileId::of(&path).unwrap()]));
+        let expected = [first.0.id(), second.0.id()];
+        drop((first, second));
+        assert!(matches!(before, ShellProbe::Running));
+        assert!(matches!(joined, ShellProbe::Running));
+        assert!(expected.iter().all(|pid| holders.contains(pid)));
+    }
+
+    #[test]
+    fn tasks_are_found_where_claude_code_puts_its_temporary_files() {
+        let folder = |macos, set: &[(&str, &str)]| {
+            claude_temporary_folder(macos, |name| {
+                set.iter()
+                    .find(|(known, _)| *known == name)
+                    .map(|(_, value)| OsString::from(value))
+            })
+        };
+        let moved = [("TMPDIR", "/system"), ("CLAUDE_CODE_TMPDIR", "/chosen")];
+        assert_eq!(folder(true, &[]), Path::new("/tmp"));
+        assert_eq!(folder(false, &[]), Path::new("/tmp"));
+        assert_eq!(folder(true, &moved), Path::new("/chosen"));
+        assert_eq!(folder(false, &moved), Path::new("/chosen"));
+        assert_eq!(folder(true, &moved[..1]), Path::new("/tmp"));
+        assert_eq!(folder(false, &moved[..1]), Path::new("/system"));
+        assert_eq!(folder(false, &[("TMPDIR", "")]), Path::new("/tmp"));
     }
 }
