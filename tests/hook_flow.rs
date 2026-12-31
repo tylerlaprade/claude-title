@@ -926,13 +926,12 @@ fn a_session_end_does_not_start_a_new_title_daemon() {
 }
 
 fn tty_path(fd: RawFd) -> PathBuf {
-    let mut buffer = vec![0_i8; 1024];
-    let result = unsafe { libc::ttyname_r(fd, buffer.as_mut_ptr(), buffer.len()) };
+    let mut buffer = vec![0_u8; 1024];
+    let result = unsafe { libc::ttyname_r(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
     assert_eq!(result, 0);
     let bytes = buffer
         .into_iter()
         .take_while(|byte| *byte != 0)
-        .map(|byte| byte as u8)
         .collect::<Vec<_>>();
     PathBuf::from(String::from_utf8(bytes).unwrap())
 }
