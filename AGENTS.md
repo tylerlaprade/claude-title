@@ -1,6 +1,6 @@
 # Agent rules
 
-`README.md` owns the product behavior. Derive title state from observable
+`README.md` and `docs/` own the product behavior. Derive title state from observable
 behavior, not command-name lists or per-user classification files.
 
 Claude Code hook payloads and event timing can change between installed
