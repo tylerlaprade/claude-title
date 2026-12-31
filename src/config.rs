@@ -24,7 +24,7 @@ const OWN_COMMANDS: [&str; 7] = [
 // Matchers rely on Claude Code's exact-name list syntax; characters outside
 // [a-zA-Z0-9_|, -] silently switch matching to an unanchored regex.
 const HOOKS: [(&str, Option<&str>); 13] = [
-    ("SessionStart", Some("startup|resume|clear")),
+    ("SessionStart", Some("startup|resume|clear|fork")),
     ("UserPromptSubmit", None),
     ("PreToolUse", None),
     ("PermissionRequest", None),
@@ -497,6 +497,16 @@ mod tests {
                 .unwrap();
             assert_eq!(own.get("matcher").and_then(Value::as_str), matcher);
         }
+    }
+
+    #[test]
+    fn every_session_start_but_a_mid_turn_compaction_sets_the_title() {
+        let (_, matcher) = HOOKS
+            .iter()
+            .find(|(event, _)| *event == "SessionStart")
+            .unwrap();
+        let sources: Vec<&str> = matcher.unwrap().split('|').collect();
+        assert_eq!(sources, ["startup", "resume", "clear", "fork"]);
     }
 
     #[test]
